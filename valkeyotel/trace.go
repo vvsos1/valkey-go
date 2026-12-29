@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/valkey-io/valkey-go"
@@ -22,6 +22,11 @@ var (
 	cacheHit    = attribute.Key("db.cache.hit")
 	cacheMiss   = attribute.Key("db.cache.miss")
 	cacheSource = attribute.Key("db.cache.source")
+)
+
+const (
+	cacheSourceLocal  = "local"
+	cacheSourceRemote = "remote"
 )
 
 type contextKey struct{}
@@ -101,7 +106,8 @@ func WithTracerProvider(provider trace.TracerProvider) Option {
 	}
 }
 
-// WithDBStatement tells the tracing hook to add raw redis commands to the db.statement attribute.
+// WithDBStatement tells the tracing hook to add raw redis commands to the db.statement attribute,
+// or to db.query.text with the semantic conventions preview.
 func WithDBStatement(f StatementFunc) Option {
 	return func(o *otelclient) {
 		o.dbStmtFunc = f
@@ -141,6 +147,87 @@ type commandMetrics struct {
 	opAttr            bool
 	opNameResolver    OpNameResolver
 	spanNameFormatter SpanNameFormatterFunc
+	metricAttrs       []attribute.KeyValue
+
+	// semantic conventions preview
+	semconv               semconvMode
+	operationDuration     metric.Float64Histogram
+	previewOpNameResolver OpNameResolver
+	serverAttrs           []attribute.KeyValue
+	targetInSpanName      bool   // false if there is a custom spanNameFormatter
+	spanTarget            string // appended to span names if not empty
+}
+
+func (c *commandMetrics) opFor(ctx context.Context, cmd valkey.Completed) operation {
+	op := operation{count: 1}
+	if c.semconv.legacy() {
+		op.legacyName = c.opNameResolver.OpName(ctx, cmd)
+	}
+	if c.semconv.preview() {
+		op.previewName = c.previewOpNameResolver.OpName(ctx, cmd)
+	}
+	return op
+}
+
+func (c *commandMetrics) multiOpFor(ctx context.Context, multi valkey.Commands) operation {
+	op := operation{count: len(multi)}
+	if c.semconv.legacy() {
+		op.legacyName = c.opNameResolver.MultiOpName(ctx, multi)
+	}
+	if c.semconv.preview() {
+		op.previewName = c.previewOpNameResolver.MultiOpName(ctx, multi)
+	}
+	return op
+}
+
+func (c *commandMetrics) multiCacheableOpFor(ctx context.Context, multi []valkey.CacheableTTL) operation {
+	op := operation{count: len(multi)}
+	if c.semconv.legacy() {
+		op.legacyName = c.opNameResolver.MultiCacheableOpName(ctx, multi)
+	}
+	if c.semconv.preview() {
+		op.previewName = c.previewOpNameResolver.MultiCacheableOpName(ctx, multi)
+	}
+	return op
+}
+
+func (c *commandMetrics) startSpan(tracer trace.Tracer, ctx context.Context, op operation, size int, sAttrs trace.SpanStartEventOption, tAttrs trace.SpanStartEventOption) (context.Context, trace.Span) {
+	var name string
+	if c.semconv.legacy() {
+		name = c.spanNameFormatter(ctx, op.legacyName)
+		op.legacyName = name // db.operation has always been the formatted name
+	}
+	if c.semconv.preview() { // a span has only one name, so the preview wins if both are emitted
+		name = c.spanNameFormatter(ctx, op.previewName)
+		if c.spanTarget != "" {
+			name += " " + c.spanTarget
+		}
+	}
+	return tracer.Start(ctx, name, kind, c.attr(op, size), sAttrs, tAttrs)
+}
+
+// do not record the full db.statement to avoid collecting sensitive data
+func (c *commandMetrics) attr(op operation, size int) trace.SpanStartEventOption {
+	attrs := append(c.semconv.systemAttrs(), attribute.Int("db.stmt_size", size))
+	if c.semconv.legacy() {
+		attrs = append(attrs, attribute.String("db.operation", op.legacyName))
+	}
+	if c.semconv.preview() {
+		attrs = append(attrs, semconv.DBOperationName(op.previewName))
+		if op.count != 1 {
+			attrs = append(attrs, semconv.DBOperationBatchSize(op.count))
+		}
+	}
+	return trace.WithAttributes(attrs...)
+}
+
+func (c *commandMetrics) setStatement(span trace.Span, stmt string) {
+	if c.semconv.legacy() {
+		span.SetAttributes(dbstmt.String(stmt))
+	}
+	if c.semconv.preview() {
+		span.SetAttributes(semconv.DBQueryText(stmt))
+	}
 }
 
 var (
@@ -153,6 +240,10 @@ var (
 )
 
 func (c *commandMetrics) recordDuration(ctx context.Context, op string, startTime time.Time, base *[]metric.RecordOption) {
+	if !c.semconv.legacy() {
+		return
+	}
+
 	count := len(*base)
 
 	var opOpt metric.RecordOption
@@ -191,17 +282,27 @@ func (c *commandMetrics) recordDuration(ctx context.Context, op string, startTim
 }
 
 func (c *commandMetrics) cacheSourceOpts(hits, total int) *[]metric.RecordOption {
+	switch cacheSourceOf(hits, total) {
+	case cacheSourceLocal:
+		return &c.cacheLocalOpts
+	case cacheSourceRemote:
+		return &c.cacheRemoteOpts
+	}
+	return &c.recordOpts
+}
+
+func cacheSourceOf(hits, total int) string {
 	if total == 0 {
-		return &c.recordOpts
+		return ""
 	}
 	if hits == total {
-		return &c.cacheLocalOpts
+		return cacheSourceLocal
 	}
-	return &c.cacheRemoteOpts
+	return cacheSourceRemote
 }
 
 func (c *commandMetrics) recordError(ctx context.Context, op string, err error) {
-	if err == nil || valkey.IsValkeyNil(err) {
+	if !c.semconv.legacy() || err == nil || valkey.IsValkeyNil(err) {
 		return
 	}
 
@@ -254,7 +355,6 @@ type otelclient struct {
 	tAttrs          trace.SpanStartEventOption
 	dbStmtFunc      StatementFunc
 	histogramOption HistogramOption
-	metricAttrs     []attribute.KeyValue
 	commandMetrics
 }
 
@@ -263,65 +363,73 @@ func (o *otelclient) B() valkey.Builder {
 }
 
 func (o *otelclient) Do(ctx context.Context, cmd valkey.Completed) (resp valkey.ValkeyResult) {
-	op := o.opNameResolver.OpName(ctx, cmd)
-	defer o.recordDuration(ctx, op, time.Now(), &o.recordOpts)
+	op := o.opFor(ctx, cmd)
+	startTime := time.Now()
+	defer o.recordDuration(ctx, op.legacyName, startTime, &o.recordOpts)
 
 	ctx, span := o.start(ctx, op, sum(cmd.Commands()))
 	if o.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(o.dbStmtFunc(cmd.Commands())))
+		o.setStatement(span, o.dbStmtFunc(cmd.Commands()))
 	}
 
 	resp = o.client.Do(ctx, cmd)
 	o.end(span, resp.Error())
-	o.recordError(ctx, op, resp.Error())
+	o.recordError(ctx, op.legacyName, resp.Error())
+	o.recordOperation(ctx, op, startTime, "", resp.Error())
 	return
 }
 
 func (o *otelclient) DoMulti(ctx context.Context, multi ...valkey.Completed) (resp []valkey.ValkeyResult) {
-	op := o.opNameResolver.MultiOpName(ctx, multi)
-	defer o.recordDuration(ctx, op, time.Now(), &o.recordOpts)
+	op := o.multiOpFor(ctx, multi)
+	startTime := time.Now()
+	defer o.recordDuration(ctx, op.legacyName, startTime, &o.recordOpts)
 
 	ctx, span := o.start(ctx, op, multiSum(multi))
 	resp = o.client.DoMulti(ctx, multi...)
 	err := firstError(resp)
 	o.end(span, err)
-	o.recordError(ctx, op, err)
+	o.recordError(ctx, op.legacyName, err)
+	o.recordOperation(ctx, op, startTime, "", err)
 	return
 }
 
 func (o *otelclient) DoStream(ctx context.Context, cmd valkey.Completed) (resp valkey.ValkeyResultStream) {
-	op := o.opNameResolver.OpName(ctx, cmd)
-	defer o.recordDuration(ctx, op, time.Now(), &o.recordOpts)
+	op := o.opFor(ctx, cmd)
+	startTime := time.Now()
+	defer o.recordDuration(ctx, op.legacyName, startTime, &o.recordOpts)
 
 	ctx, span := o.start(ctx, op, sum(cmd.Commands()))
 	if o.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(o.dbStmtFunc(cmd.Commands())))
+		o.setStatement(span, o.dbStmtFunc(cmd.Commands()))
 	}
 
 	resp = o.client.DoStream(ctx, cmd)
 	o.end(span, resp.Error())
-	o.recordError(ctx, op, resp.Error())
+	o.recordError(ctx, op.legacyName, resp.Error())
+	o.recordOperation(ctx, op, startTime, "", resp.Error())
 	return
 }
 
 func (o *otelclient) DoMultiStream(ctx context.Context, multi ...valkey.Completed) (resp valkey.MultiValkeyResultStream) {
-	op := o.opNameResolver.MultiOpName(ctx, multi)
-	defer o.recordDuration(ctx, op, time.Now(), &o.recordOpts)
+	op := o.multiOpFor(ctx, multi)
+	startTime := time.Now()
+	defer o.recordDuration(ctx, op.legacyName, startTime, &o.recordOpts)
 
 	ctx, span := o.start(ctx, op, multiSum(multi))
 	resp = o.client.DoMultiStream(ctx, multi...)
 	o.end(span, resp.Error())
-	o.recordError(ctx, op, resp.Error())
+	o.recordError(ctx, op.legacyName, resp.Error())
+	o.recordOperation(ctx, op, startTime, "", resp.Error())
 	return
 }
 
 func (o *otelclient) DoCache(ctx context.Context, cmd valkey.Cacheable, ttl time.Duration) (resp valkey.ValkeyResult) {
-	op := o.opNameResolver.OpName(ctx, valkey.Completed(cmd))
+	op := o.opFor(ctx, valkey.Completed(cmd))
 	startTime := time.Now()
 
 	ctx, span := o.start(ctx, op, sum(cmd.Commands()))
 	if o.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(o.dbStmtFunc(cmd.Commands())))
+		o.setStatement(span, o.dbStmtFunc(cmd.Commands()))
 	}
 
 	resp = o.client.DoCache(ctx, cmd, ttl)
@@ -336,14 +444,15 @@ func (o *otelclient) DoCache(ctx context.Context, cmd valkey.Cacheable, ttl time
 	}
 	span.SetAttributes(cacheHit.Int(hitCount), cacheMiss.Int(missCount))
 	o.end(span, resp.Error())
-	o.recordError(ctx, op, resp.Error())
-	o.recordDuration(ctx, op, startTime, o.cacheSourceOpts(hitCount, 1))
+	o.recordError(ctx, op.legacyName, resp.Error())
+	o.recordDuration(ctx, op.legacyName, startTime, o.cacheSourceOpts(hitCount, 1))
+	o.recordOperation(ctx, op, startTime, cacheSourceOf(hitCount, 1), resp.Error())
 
 	return
 }
 
 func (o *otelclient) DoMultiCache(ctx context.Context, multi ...valkey.CacheableTTL) (resps []valkey.ValkeyResult) {
-	op := o.opNameResolver.MultiCacheableOpName(ctx, multi)
+	op := o.multiCacheableOpFor(ctx, multi)
 	startTime := time.Now()
 
 	ctx, span := o.start(ctx, op, multiCacheableSum(multi))
@@ -363,8 +472,9 @@ func (o *otelclient) DoMultiCache(ctx context.Context, multi ...valkey.Cacheable
 	span.SetAttributes(cacheHit.Int(hitCount), cacheMiss.Int(missCount))
 	err := firstError(resps)
 	o.end(span, err)
-	o.recordError(ctx, op, err)
-	o.recordDuration(ctx, op, startTime, o.cacheSourceOpts(hitCount, len(resps)))
+	o.recordError(ctx, op.legacyName, err)
+	o.recordDuration(ctx, op.legacyName, startTime, o.cacheSourceOpts(hitCount, len(resps)))
+	o.recordOperation(ctx, op, startTime, cacheSourceOf(hitCount, len(resps)), err)
 
 	return
 }
@@ -395,11 +505,11 @@ func (o *otelclient) Dedicate() (valkey.DedicatedClient, func()) {
 }
 
 func (o *otelclient) Receive(ctx context.Context, subscribe valkey.Completed, fn func(msg valkey.PubSubMessage)) (err error) {
-	op := o.opNameResolver.OpName(ctx, subscribe)
+	op := o.opFor(ctx, subscribe)
 	ctx, span := o.start(ctx, op, sum(subscribe.Commands()))
 
 	if o.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(o.dbStmtFunc(subscribe.Commands())))
+		o.setStatement(span, o.dbStmtFunc(subscribe.Commands()))
 	}
 
 	err = o.client.Receive(ctx, subscribe, fn)
@@ -410,7 +520,7 @@ func (o *otelclient) Receive(ctx context.Context, subscribe valkey.Completed, fn
 func (o *otelclient) Nodes() map[string]valkey.Client {
 	nodes := o.client.Nodes()
 	for addr, client := range nodes {
-		nodes[addr] = &otelclient{
+		node := &otelclient{
 			client:          client,
 			meterProvider:   o.meterProvider,
 			tracerProvider:  o.tracerProvider,
@@ -418,12 +528,13 @@ func (o *otelclient) Nodes() map[string]valkey.Client {
 			meter:           o.meter,
 			cscMiss:         o.cscMiss,
 			cscHits:         o.cscHits,
-			sAttrs:          serverAttrs(addr),
 			tAttrs:          o.tAttrs,
 			histogramOption: o.histogramOption,
 			dbStmtFunc:      o.dbStmtFunc,
 			commandMetrics:  o.commandMetrics,
 		}
+		node.setServer(addr)
+		nodes[addr] = node
 	}
 	return nodes
 }
@@ -481,38 +592,42 @@ func (d *dedicated) B() valkey.Builder {
 }
 
 func (d *dedicated) Do(ctx context.Context, cmd valkey.Completed) (resp valkey.ValkeyResult) {
-	op := d.opNameResolver.OpName(ctx, cmd)
-	defer d.recordDuration(ctx, op, time.Now(), &d.recordOpts)
+	op := d.opFor(ctx, cmd)
+	startTime := time.Now()
+	defer d.recordDuration(ctx, op.legacyName, startTime, &d.recordOpts)
 
 	ctx, span := d.start(ctx, op, sum(cmd.Commands()))
 	if d.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(d.dbStmtFunc(cmd.Commands())))
+		d.setStatement(span, d.dbStmtFunc(cmd.Commands()))
 	}
 
 	resp = d.client.Do(ctx, cmd)
 	d.end(span, resp.Error())
-	d.recordError(ctx, op, resp.Error())
+	d.recordError(ctx, op.legacyName, resp.Error())
+	d.recordOperation(ctx, op, startTime, "", resp.Error())
 	return
 }
 
 func (d *dedicated) DoMulti(ctx context.Context, multi ...valkey.Completed) (resp []valkey.ValkeyResult) {
-	op := d.opNameResolver.MultiOpName(ctx, multi)
-	defer d.recordDuration(ctx, op, time.Now(), &d.recordOpts)
+	op := d.multiOpFor(ctx, multi)
+	startTime := time.Now()
+	defer d.recordDuration(ctx, op.legacyName, startTime, &d.recordOpts)
 
 	ctx, span := d.start(ctx, op, multiSum(multi))
 	resp = d.client.DoMulti(ctx, multi...)
 	err := firstError(resp)
 	d.end(span, err)
-	d.recordError(ctx, op, err)
+	d.recordError(ctx, op.legacyName, err)
+	d.recordOperation(ctx, op, startTime, "", err)
 	return
 }
 
 func (d *dedicated) Receive(ctx context.Context, subscribe valkey.Completed, fn func(msg valkey.PubSubMessage)) (err error) {
-	op := d.opNameResolver.OpName(ctx, subscribe)
+	op := d.opFor(ctx, subscribe)
 
 	ctx, span := d.start(ctx, op, sum(subscribe.Commands()))
 	if d.dbStmtFunc != nil {
-		span.SetAttributes(dbstmt.String(d.dbStmtFunc(subscribe.Commands())))
+		d.setStatement(span, d.dbStmtFunc(subscribe.Commands()))
 	}
 
 	err = d.client.Receive(ctx, subscribe, fn)
@@ -562,39 +677,18 @@ func multiCacheableSum(multi []valkey.CacheableTTL) (v int) {
 	return v
 }
 
-func (o *otelclient) start(ctx context.Context, op string, size int) (context.Context, trace.Span) {
-	spanName := o.spanNameFormatter(ctx, op)
-	return startSpan(o.tracer, ctx, spanName, size, o.sAttrs, o.tAttrs)
+func (o *otelclient) start(ctx context.Context, op operation, size int) (context.Context, trace.Span) {
+	return o.startSpan(o.tracer, ctx, op, size, o.sAttrs, o.tAttrs)
 }
 
 func (o *otelclient) end(span trace.Span, err error) {
-	endSpan(span, err)
+	o.semconv.endSpan(span, err)
 }
 
-func (d *dedicated) start(ctx context.Context, op string, size int) (context.Context, trace.Span) {
-	spanName := d.spanNameFormatter(ctx, op)
-	return startSpan(d.tracer, ctx, spanName, size, d.sAttrs, d.tAttrs)
+func (d *dedicated) start(ctx context.Context, op operation, size int) (context.Context, trace.Span) {
+	return d.startSpan(d.tracer, ctx, op, size, d.sAttrs, d.tAttrs)
 }
 
 func (d *dedicated) end(span trace.Span, err error) {
-	endSpan(span, err)
-}
-
-func startSpan(tracer trace.Tracer, ctx context.Context, op string, size int, sAttrs trace.SpanStartEventOption, tAttrs trace.SpanStartEventOption) (context.Context, trace.Span) {
-	return tracer.Start(ctx, op, kind, attr(op, size), sAttrs, tAttrs)
-}
-
-func endSpan(span trace.Span, err error) {
-	if err != nil && !valkey.IsValkeyNil(err) {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-	} else {
-		span.SetStatus(codes.Ok, "")
-	}
-	span.End()
-}
-
-// do not record the full db.statement to avoid collecting sensitive data
-func attr(op string, size int) trace.SpanStartEventOption {
-	return trace.WithAttributes(dbattr, attribute.String("db.operation", op), attribute.Int("db.stmt_size", size))
+	d.semconv.endSpan(span, err)
 }

@@ -70,6 +70,19 @@ func main() {
 }
 ```
 
+## Semantic conventions preview
+
+By default, the names above and the `db.system`, `db.statement` and `db.operation` span attributes are used.
+Set the `OTEL_SEMCONV_STABILITY_PREVIEW` environment variable to follow the current [OpenTelemetry database semantic conventions](https://opentelemetry.io/docs/specs/semconv/db/) instead:
+
+- `database`: emit the new conventions only
+- `database/dup`: emit both. A span has only one name and status, and they follow the new conventions.
+
+With the preview, `db.client.operation.duration` replaces `valkey_command_duration_seconds` and `valkey_command_errors`. Failed operations have an `error.type` attribute: the error prefix, such as `WRONGTYPE`, for error replies, and the Go error type for other errors.
+Dial and client side caching metrics keep their names.
+
+The preview is based on the [Redis conventions](https://opentelemetry.io/docs/specs/semconv/db/redis/), which are still in development, so it may change.
+
 See [valkeyhook](../valkeyhook) if you want more customizations.
 
 To send these metrics to Cloud Monitoring and the traces to Cloud Trace, see [valkeyotelgcp](../valkeyotelgcp).

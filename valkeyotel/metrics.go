@@ -11,7 +11,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
@@ -44,6 +43,7 @@ func WithMeterProvider(provider metric.MeterProvider) Option {
 
 // WithOperationMetricAttr sets the operation name as an attribute for duration and error metrics.
 // This may cause memory usage to increase with the number of commands used.
+// db.client.operation.duration always has the operation name.
 func WithOperationMetricAttr() Option {
 	return func(cli *otelclient) {
 		cli.opAttr = true
@@ -65,12 +65,15 @@ type dialMetrics struct {
 
 type dialTracer struct {
 	trace.Tracer
-	tAttrs trace.SpanStartEventOption
+	tAttrs  trace.SpanStartEventOption
+	semconv semconvMode
 }
 
 // WithHistogramOption sets the HistogramOption: the bucket boundaries, in seconds, of the
 // latency histograms valkey_command_duration_seconds and valkey_dial_latency.
 // If not set, DefaultHistogramBuckets will be used.
+// It also applies to db.client.operation.duration, which otherwise uses the boundaries
+// recommended by the semantic conventions.
 func WithHistogramOption(histogramOption HistogramOption) Option {
 	return func(cli *otelclient) {
 		cli.histogramOption = histogramOption
@@ -90,7 +93,7 @@ func NewClient(clientOption valkey.ClientOption, opts ...Option) (valkey.Client,
 	}
 
 	if len(clientOption.InitAddress) == 1 {
-		oclient.sAttrs = serverAttrs(clientOption.InitAddress[0])
+		oclient.setServer(clientOption.InitAddress[0])
 	}
 
 	if clientOption.DialCtxFn == nil {
@@ -131,7 +134,7 @@ func NewClient(clientOption valkey.ClientOption, opts ...Option) (valkey.Client,
 		return nil, err
 	}
 
-	clientOption.DialCtxFn = trackDialing(metrics, dialTracer{Tracer: oclient.tracer, tAttrs: oclient.tAttrs}, clientOption.DialCtxFn)
+	clientOption.DialCtxFn = trackDialing(metrics, dialTracer{Tracer: oclient.tracer, tAttrs: oclient.tAttrs, semconv: oclient.semconv}, clientOption.DialCtxFn)
 
 	cli, err := valkey.NewClient(clientOption)
 	if err != nil {
@@ -142,18 +145,39 @@ func NewClient(clientOption valkey.ClientOption, opts ...Option) (valkey.Client,
 	return oclient, nil
 }
 
+// setServer sets the server the client is configured with.
+func (o *otelclient) setServer(addr string) {
+	o.sAttrs = serverAttrs(addr)
+	if !o.semconv.preview() {
+		return
+	}
+	attrs, target := semconvServer(addr)
+	o.serverAttrs = attrs
+	if o.targetInSpanName {
+		o.spanTarget = target
+	}
+	if !o.semconv.legacy() {
+		o.sAttrs = trace.WithAttributes(attrs...)
+	}
+}
+
 func newClient(opts ...Option) (*otelclient, error) {
 	cli := &otelclient{
 		sAttrs: trace.WithAttributes(),
 		tAttrs: trace.WithAttributes(),
 	}
+	cli.semconv = semconvModeFromEnv()
 	for _, opt := range opts {
 		opt(cli)
 	}
 	cli.cacheLocalOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
-		append(slices.Clone(cli.metricAttrs), cacheSource.String("local"))...))}
+		append(slices.Clone(cli.metricAttrs), cacheSource.String(cacheSourceLocal))...))}
 	cli.cacheRemoteOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
-		append(slices.Clone(cli.metricAttrs), cacheSource.String("remote"))...))}
+		append(slices.Clone(cli.metricAttrs), cacheSource.String(cacheSourceRemote))...))}
+	operationBuckets := cli.histogramOption.Buckets
+	if operationBuckets == nil {
+		operationBuckets = semconvHistogramBuckets
+	}
 	if cli.histogramOption.Buckets == nil {
 		cli.histogramOption.Buckets = defaultHistogramBuckets
 	}
@@ -163,9 +187,12 @@ func newClient(opts ...Option) (*otelclient, error) {
 	if cli.tracerProvider == nil {
 		cli.tracerProvider = otel.GetTracerProvider() // Default to global TracerProvider
 	}
+	cli.previewOpNameResolver = cli.opNameResolver
 	if cli.opNameResolver == nil {
+		cli.previewOpNameResolver = semconvOpNameResolver{}
 		cli.opNameResolver = &DefaultOpNameResolver{Limit: 5}
 	}
+	cli.targetInSpanName = cli.spanNameFormatter == nil
 	if cli.spanNameFormatter == nil {
 		cli.spanNameFormatter = defaultSpanNameFormatter
 	}
@@ -182,6 +209,20 @@ func newClient(opts ...Option) (*otelclient, error) {
 	cli.cscHits, err = cli.meter.Int64Counter("valkey_do_cache_hits")
 	if err != nil {
 		return nil, err
+	}
+	if cli.semconv.preview() {
+		cli.operationDuration, err = cli.meter.Float64Histogram(
+			"db.client.operation.duration",
+			metric.WithUnit("s"),
+			metric.WithDescription("Duration of database client operations."),
+			metric.WithExplicitBucketBoundaries(operationBuckets...),
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !cli.semconv.legacy() {
+		return cli, nil
 	}
 	cli.duration, err = cli.meter.Float64Histogram(
 		"valkey_command_duration_seconds",
@@ -200,8 +241,8 @@ func newClient(opts ...Option) (*otelclient, error) {
 
 func trackDialing(m dialMetrics, t dialTracer, dialFn func(context.Context, string, *net.Dialer, *tls.Config) (conn net.Conn, err error)) func(context.Context, string, *net.Dialer, *tls.Config) (conn net.Conn, err error) {
 	return func(ctx context.Context, dst string, dialer *net.Dialer, tlsConfig *tls.Config) (conn net.Conn, err error) {
-		ctx, span := t.Start(ctx, "valkey.dial", kind, trace.WithAttributes(dbattr), serverAttrs(dst), t.tAttrs)
-		defer span.End()
+		ctx, span := t.Start(ctx, "valkey.dial", kind, trace.WithAttributes(t.semconv.systemAttrs()...), serverAttrs(dst), t.tAttrs)
+		defer func() { t.semconv.endSpan(span, err) }()
 
 		m.attempt.Add(ctx, 1, m.addOpts...)
 
@@ -209,11 +250,8 @@ func trackDialing(m dialMetrics, t dialTracer, dialFn func(context.Context, stri
 
 		conn, err = dialFn(ctx, dst, dialer, tlsConfig)
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
 			return nil, err
 		}
-		span.SetStatus(codes.Ok, "")
 
 		// Use floating point division for higher precision (instead of Seconds method).
 		m.latency.Record(ctx, float64(time.Since(start))/float64(time.Second), m.recordOpts...)

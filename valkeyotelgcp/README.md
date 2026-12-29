@@ -146,6 +146,7 @@ The Telemetry API stores OTLP metrics in Google Cloud Managed Service for Promet
 | `valkey_dial_latency` | Histogram | s | `valkey.instance` | Time to open a connection |
 
 - `operation` is the command name, such as `GET`. Pipelines (`DoMulti`) are labelled with up to five command names, such as `SET GET`.
+- The dashboard uses these names. With the [semantic conventions preview](../valkeyotel#semantic-conventions-preview), use `database/dup` to keep its command charts working.
 - `valkey.instance` is there only with `MemorystoreInstance`. In PromQL, a label name with a dot is quoted: `{"valkey.instance"="my-instance"}`.
 - The resource attributes that aren't labels, such as `cloud.platform`, go to the `target_info` metric.
 
